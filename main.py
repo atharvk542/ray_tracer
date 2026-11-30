@@ -1,6 +1,5 @@
 import serial
 import moderngl
-import keyboard
 import time
 import trimesh
 import moderngl_window as glw
@@ -14,11 +13,9 @@ USE_SERIAL = False
 if USE_SERIAL:
     ser = serial.Serial('/dev/cu.usbmodem1101', 115200, timeout=0.1)
 
-
 SCENE_FILENAME = "box1.glb"
 UBO_BINDING = 3
-BOX_CENTER = np.array([0.278, 0.2, 0.2744], dtype=np.float32)
-# BOX_CENTER = np.array([-7, -0.3, 5.5], dtype=np.float32)
+BOX_CENTER = np.array([0.278, 0.2, 0.2744], dtype=np.float32) # TODO calculate from scene file
 
 pressed_keys = set()
 
@@ -46,8 +43,6 @@ def get_camera_direction(yaw, pitch, roll):
     x = np.sin(yaw) * np.cos(pitch)
     y = -np.cos(yaw) * np.cos(pitch)
     z = np.sin(pitch)
-
-    return np.array([x, y, z], dtype=np.float32)
 
     return np.array([x, y, z], dtype=np.float32)
 
@@ -130,6 +125,7 @@ def create_triangle_ubo(scene, ctx, triangle_count):
         gpu_data[i, 6, 2] = ior
 
     # upload to uniform buffer object
+    # TODO convert to floating point texture for larger scenes
     triangle_ubo = ctx.buffer(
         gpu_data.tobytes()
     )
@@ -148,9 +144,17 @@ def load_scene(filename, ctx):
     vertex_shader=Path("shaders/vertex.glsl").read_text(encoding="utf-8"), 
     fragment_shader=Path("shaders/fragment.glsl").read_text(encoding="utf-8")
     )
+    
+    # find and upload light sources in the scene
+    light_sources = []
+    for i, tri in enumerate(scene):
+        if np.linalg.norm(tri["emission"]) > 0.0:
+            light_sources.append(i)
+    
+    program["light_count"].value = len(light_sources)
+    program["light_indices"].value = tuple(light_sources) + (0,) * (30 - len(light_sources)) # TODO remove hardcoded 30
 
     triangle_ubo = create_triangle_ubo(scene, ctx, len(scene))
-    # triangle_ubo = ""
 
     program["TriangleBuffer"].binding = UBO_BINDING
 
@@ -243,6 +247,8 @@ if __name__ == '__main__':
     # initialize camera state
     camera_position = BOX_CENTER
     camera_direction = np.array([0.0, -1.0, 0.0], dtype=np.float32)
+    program['camera_position'].value = tuple(camera_position)
+    program['camera_direction'].value = tuple(camera_direction)
     program['tri_count'].value = 30
 
     last_time = time.perf_counter()
@@ -254,7 +260,6 @@ if __name__ == '__main__':
                     yaw, pitch, roll = imu_data
                     camera_direction = get_camera_direction(yaw, pitch, roll)
                     
-
             else:        
                 # calculate delta time for camera movement
                 current_time = time.perf_counter()

@@ -5,6 +5,8 @@ uniform int tri_count;
 uniform vec3 iResolution;
 uniform vec3 camera_position;
 uniform vec3 camera_direction;
+uniform int light_count;
+uniform int light_indices[TRIANGLE_MAX];
 
 // A triangle along with some shading parameters
 struct triangle_t {
@@ -51,17 +53,47 @@ bool ray_triangle_intersection(out float out_t, vec3 origin, vec3 direction, tri
     vec3 e_1 = tri.positions[1].xyz - tri.positions[0].xyz;
     vec3 e_2 = tri.positions[2].xyz - tri.positions[0].xyz;
 
-    mat3 cols = mat3(-direction, e_1, e_2);
-    vec3 pos_minus_v0 = origin - tri.positions[0].xyz;
-    vec3 cof = inverse(cols) * pos_minus_v0;
+    // replace with muller trumbore
+    vec3 pvec = cross(direction, e_2);
+    float det = dot(e_1, pvec);
 
-    out_t = cof[0];
-
-    if (cof[0] >= float(0) && cof[1] >= float(0) && cof[2] >= float(0) && cof[1] + cof[2] <= float(1)) {
-        return true;
+    // culling, if determinant negative then triangle is back facing, or ray parallel to triangle
+    if (abs(det) < 1e-8) {
+        return false;
     }
 
-    return false;
+    float inv_det = 1.0 / det;
+    vec3 tvec = origin - tri.positions[0].xyz;
+    float u = dot(tvec, pvec) * inv_det;
+
+    // reject if u is outside the triangle
+    // (since we are using barycentric coordinates, meaning u and v must be between 0 and 1, and u + v <= 1)
+    if (u < 0.0 || u > 1.0) {
+        return false;
+    }
+
+    vec3 qvec = cross(tvec, e_1);
+    float v = dot(direction, qvec) * inv_det;
+    if (v < 0.0 || u + v > 1.0) {
+        return false;
+    }
+
+    out_t = dot(e_2, qvec) * inv_det;
+
+    return out_t >= 1e-6; 
+
+    // old matrix-inversion based code
+    // mat3 cols = mat3(-direction, e_1, e_2);
+    // vec3 pos_minus_v0 = origin - tri.positions[0].xyz;
+    // vec3 cof = inverse(cols) * pos_minus_v0;
+
+    // out_t = cof[0];
+
+    // if (cof[0] >= float(0) && cof[1] >= float(0) && cof[2] >= float(0) && cof[1] + cof[2] <= float(1)) {
+    //     return true;
+    // }
+
+    // return false;
 }
 
 vec3 getCenter(triangle_t tri) {
@@ -77,8 +109,6 @@ vec3 getCenter(triangle_t tri) {
 bool ray_mesh_intersection(
     out float out_t,
     out int out_index,
-    out triangle_t light_sources[TRIANGLE_MAX],
-    out int ind,
     vec3 origin,
     vec3 direction
 ) {
@@ -88,16 +118,8 @@ bool ray_mesh_intersection(
     bool hit = false;
     int hit_index = -1;
 
-    ind = 0;
-
     for (int i = 0; i < tri_count; i++) {
         float temp = 0.0;
-
-        // track if the triangle is a light source for later lighting detection
-        if (length(tris[i].emission.xyz) > 0.0) {
-            light_sources[ind] = tris[i];
-            ind++;
-        }
 
         // check for intersection with each triangle, return the closest one
         if (ray_triangle_intersection(temp, origin, direction, tris[i])) {
@@ -121,41 +143,31 @@ bool isInShadow(
 ) {
     const float shadow_bias = 0.001;
 
-    // offset shadow ray along the hit normal by a little bit to avoid self intersection
-    vec3 shadow_origin = hit_point + normal * shadow_bias;
+    vec3 origin = hit_point + normal * shadow_bias;
+    vec3 toLight = light_position - origin;
 
-    // calculate direction and distance from the new origin.
-    vec3 toLight = light_position - shadow_origin;
     float max_distance = length(toLight);
-    vec3 light_dir = normalize(toLight);
+    vec3 direction = toLight / max_distance;
 
-    float shadow_t;
-    int shadow_index;
-    int dummy_ind;
+    for (int i = 0; i < tri_count; i++) {
+        float t;
 
-    triangle_t dummy_lights[TRIANGLE_MAX];
-
-    if (ray_mesh_intersection(
-        shadow_t,
-        shadow_index,
-        dummy_lights,
-        dummy_ind,
-        shadow_origin,
-        light_dir
-    )) {
-        return shadow_t < max_distance - 1e-4;
+        if (ray_triangle_intersection(
+            t, origin, direction, tris[i]
+        )) {
+            if (t < max_distance - 1e-4) {
+                return true;
+            }
+        }
     }
 
     return false;
 }
-
 // calculate main lighting at a ray intersection point with lambertian shading, ambient light, and shadows
 vec3 calculateLighting(
     triangle_t tri,
     vec3 hit_point,
-    vec3 ray_direction,
-    triangle_t light_sources[TRIANGLE_MAX],
-    int ind
+    vec3 ray_direction
 ) {
     float PI = 3.14159265;
 
@@ -167,8 +179,8 @@ vec3 calculateLighting(
     // use triangle's surface normal for lighting and shadows (it breaks if u use light direciton)
     vec3 normal = normalize(tri.normal.xyz);
 
-    for (int i = 0; i < ind; i++) {
-        vec3 light_center = getCenter(light_sources[i]);
+    for (int i = 0; i < light_count; i++) {
+        vec3 light_center = getCenter(tris[light_indices[i]]);
         vec3 light_dir = normalize(light_center - hit_point);
 
         float NdotL = max(0.0, dot(normal, light_dir));
@@ -178,8 +190,8 @@ vec3 calculateLighting(
 
             lighting +=
                 (tri.color.xyz / PI) *
-                light_sources[i].emission.xyz *
-                NdotL / float(ind);
+                tris[light_indices[i]].emission.xyz *
+                NdotL / float(light_count);
         }
     }
 
@@ -196,15 +208,10 @@ vec3 traceRay(vec3 ray_origin, vec3 ray_direction) {
 
         float t;
         int tri_index;
-        int ind;
 
-        triangle_t light_sources[TRIANGLE_MAX];
-
-        if (!ray_mesh_intersection(
-            t, tri_index, light_sources, ind,
-            ray_origin, ray_direction
-        ))
+        if (!ray_mesh_intersection(t, tri_index, ray_origin, ray_direction)){
             break;
+        } 
 
         triangle_t tri = tris[tri_index];
 
@@ -213,7 +220,7 @@ vec3 traceRay(vec3 ray_origin, vec3 ray_direction) {
 
         // calculate lighting at the intersection for each bounce
         result += throughput * calculateLighting(
-            tri, hit_point, ray_direction, light_sources, ind
+            tri, hit_point, ray_direction
         );
 
         // stop if surface isn't reflective or transparent
