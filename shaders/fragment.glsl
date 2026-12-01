@@ -1,12 +1,16 @@
 #version 330
 
 #define TRIANGLE_MAX 30
+#define LIGHT_MAX 10
+
 uniform int tri_count;
 uniform vec3 iResolution;
 uniform vec3 camera_position;
 uniform vec3 camera_direction;
+
 uniform int light_count;
-uniform int light_indices[TRIANGLE_MAX];
+uniform vec3 light_positions[LIGHT_MAX];
+uniform vec3 light_emissions[LIGHT_MAX];
 
 // A triangle along with some shading parameters
 struct triangle_t {
@@ -96,10 +100,6 @@ bool ray_triangle_intersection(out float out_t, vec3 origin, vec3 direction, tri
     // return false;
 }
 
-vec3 getCenter(triangle_t tri) {
-    return (tri.positions[0].xyz + tri.positions[1].xyz + tri.positions[2].xyz) / 3.0;
-}
-
 // Checks whether a ray intersects any triangle of the mesh
 // \param out_t The ray parameter at the closest intersection (if any) (t)
 // \param out_index The index of the closest triangle that was intersected (if any), -1 otherwise
@@ -164,34 +164,27 @@ bool isInShadow(
     return false;
 }
 // calculate main lighting at a ray intersection point with lambertian shading, ambient light, and shadows
-vec3 calculateLighting(
-    triangle_t tri,
-    vec3 hit_point,
-    vec3 ray_direction
-) {
-    float PI = 3.14159265;
+vec3 calculateLighting(triangle_t tri, vec3 hit_point, vec3 ray_direction) {
+    const float PI = 3.14159265;
 
     if (length(tri.emission.xyz) > 0.0)
         return tri.emission.xyz;
 
-    vec3 lighting = 0.1 * tri.color.xyz;
-
-    // use triangle's surface normal for lighting and shadows (it breaks if u use light direciton)
+    float ambient = 0.2;
+    vec3 lighting = ambient * tri.color.xyz;
     vec3 normal = normalize(tri.normal.xyz);
 
+    // iterate through all light centers, calculate contribution from each light source, check for shadows
     for (int i = 0; i < light_count; i++) {
-        vec3 light_center = getCenter(tris[light_indices[i]]);
+        vec3 light_center = light_positions[i];
+
         vec3 light_dir = normalize(light_center - hit_point);
 
         float NdotL = max(0.0, dot(normal, light_dir));
 
         if (NdotL > 0.0 &&
             !isInShadow(hit_point, normal, light_center)) {
-
-            lighting +=
-                (tri.color.xyz / PI) *
-                tris[light_indices[i]].emission.xyz *
-                NdotL / float(light_count);
+            lighting += (tri.color.xyz / PI) * light_emissions[i] * NdotL;
         }
     }
 

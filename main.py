@@ -15,6 +15,7 @@ if USE_SERIAL:
 
 SCENE_FILENAME = "box1.glb"
 UBO_BINDING = 3
+LIGHT_MAX = 10
 BOX_CENTER = np.array([0.278, 0.2, 0.2744], dtype=np.float32) # TODO calculate from scene file
 
 pressed_keys = set()
@@ -77,7 +78,7 @@ def load_mesh(filename, color=(0.8, 0.8, 0.8)):
 
     return triangles
 
-def create_triangle_ubo(scene, ctx, triangle_count):
+def create_triangle_texture(scene, ctx, triangle_count):
     # 7 vec4 slots per triangle:
     # 0-2: positions
     # 3: normal
@@ -85,52 +86,69 @@ def create_triangle_ubo(scene, ctx, triangle_count):
     # 5: emission
     # 6: reflectivity, transparency, ior, padding
 
-    gpu_data = np.zeros(
-        (triangle_count, 7, 4),
-        dtype=np.float32
-    )
+    gpu_data = np.zeros((triangle_count, 7, 4), dtype=np.float32)
 
     for i, tri in enumerate(scene):
+        gpu_data[i, 0:3, 0:3] = np.asarray(tri["positions"], dtype=np.float32)
+        gpu_data[i, 3, 0:3] = tri["normal"]
+        gpu_data[i, 4, 0:3] = tri["color"]
+        gpu_data[i, 5, 0:3] = tri["emission"]
+        gpu_data[i, 6, 0] = tri.get("reflectivity", 0.0)
+        gpu_data[i, 6, 1] = tri.get("transparency", 0.0)
+        gpu_data[i, 6, 2] = tri.get("ior", 1.0)
+        
+    tex = ctx.texture((7, n), 4, gpu_data.tobytes(), dtype="f4")
+    return tex
 
-        positions = np.asarray(
-            tri["positions"],
-            dtype=np.float32
-        )
+def group_lights(scene):
+    groups = {}
 
-        normal = np.asarray(
-            tri["normal"],
-            dtype=np.float32
-        )
+    # aggregate triangles by light_id into groups
+    for i, tri in enumerate(scene):
+        if np.linalg.norm(tri["emission"]) <= 0:
+            continue
 
-        color = np.asarray(
-            tri["color"],
-            dtype=np.float32
-        )
+        light_id = tri.get("light_id", ("triangle", i))
 
-        emission = np.asarray(
-            tri["emission"],
-            dtype=np.float32
-        )
+        if light_id not in groups:
+            groups[light_id] = []
 
-        reflectivity = float(tri.get("reflectivity", 0.0))
-        transparency = float(tri.get("transparency", 0.0))
-        ior = float(tri.get("ior", 1.0))
+        groups[light_id].append(tri)
 
-        gpu_data[i, 0:3, 0:3] = positions
-        gpu_data[i, 3, 0:3] = normal
-        gpu_data[i, 4, 0:3] = color
-        gpu_data[i, 5, 0:3] = emission
-        gpu_data[i, 6, 0] = reflectivity
-        gpu_data[i, 6, 1] = transparency
-        gpu_data[i, 6, 2] = ior
+    lights = []
 
-    # upload to uniform buffer object
-    # TODO convert to floating point texture for larger scenes
-    triangle_ubo = ctx.buffer(
-        gpu_data.tobytes()
-    )
+    # generate one light per group
+    for group in groups.values():
+        centers = []
+        areas = []
+        emissions = []
 
-    return triangle_ubo
+        for tri in group:
+            vertices = np.asarray(tri["positions"])
+
+            e1 = vertices[1] - vertices[0]
+            e2 = vertices[2] - vertices[0]
+
+            area = 0.5 * np.linalg.norm(np.cross(e1, e2))
+
+            centers.append(vertices.mean(axis=0))
+            areas.append(area)
+            emissions.append(tri["emission"])
+
+        # if point light, skip and just use first triangle's center / emission
+        if sum(areas) <= 0:
+            continue 
+
+        lights.append({
+            "position": np.average(
+                centers, weights=areas, axis=0
+            ),
+            "emission": np.average(
+                emissions, weights=areas, axis=0
+            )
+        })
+
+    return lights
 
 def load_scene(filename, ctx):
 
@@ -145,20 +163,25 @@ def load_scene(filename, ctx):
     fragment_shader=Path("shaders/fragment.glsl").read_text(encoding="utf-8")
     )
     
-    # find and upload light sources in the scene
-    light_sources = []
-    for i, tri in enumerate(scene):
-        if np.linalg.norm(tri["emission"]) > 0.0:
-            light_sources.append(i)
-    
-    program["light_count"].value = len(light_sources)
-    program["light_indices"].value = tuple(light_sources) + (0,) * (30 - len(light_sources)) # TODO remove hardcoded 30
+    # find and upload light centroids in the scene
+    lights = group_lights(scene)
 
-    triangle_ubo = create_triangle_ubo(scene, ctx, len(scene))
+    light_positions = np.zeros((LIGHT_MAX, 3), dtype="f4")
+    light_emissions = np.zeros((LIGHT_MAX, 3), dtype="f4")
 
-    program["TriangleBuffer"].binding = UBO_BINDING
+    for i, light in enumerate(lights):
+        light_positions[i] = light["position"]
+        light_emissions[i] = light["emission"]
 
-    triangle_ubo.bind_to_uniform_block(UBO_BINDING)
+    program["light_count"].value = len(lights)
+    program["light_positions"].write(light_positions.tobytes())
+    program["light_emissions"].write(light_emissions.tobytes())
+
+    # create triangle texture
+    tri_tex = create_triangle_texture(scene, ctx)
+    tri_tex.use(location=0)
+    program["tri_tex"].value = 0
+    program["tri_count"].value = len(scene)
 
     # draw fullscreen quad for vertex shader
     quad_vertices = np.array([
@@ -260,17 +283,16 @@ if __name__ == '__main__':
                     yaw, pitch, roll = imu_data
                     camera_direction = get_camera_direction(yaw, pitch, roll)
                     
-            else:        
-                # calculate delta time for camera movement
-                current_time = time.perf_counter()
-                dt = current_time - last_time
-                last_time = current_time
+            # calculate delta time for camera movement
+            current_time = time.perf_counter()
+            dt = current_time - last_time
+            last_time = current_time
 
-                # clamp
-                dt = min(dt, 0.05)
+            # clamp
+            dt = min(dt, 0.05)
 
-                # update camera position
-                camera_position = move_camera(camera_position, dt)
+            # update camera position
+            camera_position = move_camera(camera_position, dt)
 
             window.clear(0.0, 0.0, 0.0, 1.0)
 
