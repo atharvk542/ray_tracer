@@ -1,6 +1,5 @@
 #version 330
 
-#define TRIANGLE_MAX 30
 #define LIGHT_MAX 10
 
 uniform int tri_count;
@@ -11,6 +10,9 @@ uniform vec3 camera_direction;
 uniform int light_count;
 uniform vec3 light_positions[LIGHT_MAX];
 uniform vec3 light_emissions[LIGHT_MAX];
+
+uniform sampler2D tri_tex;
+
 
 // A triangle along with some shading parameters
 struct triangle_t {
@@ -24,9 +26,21 @@ struct triangle_t {
     float ior;
 };
 
-layout(std140) uniform TriangleBuffer {
-    triangle_t tris[TRIANGLE_MAX];
-};
+triangle_t get_triangle(int i) {
+    triangle_t tri;
+    tri.positions[0] = texelFetch(tri_tex, ivec2(0, i), 0);
+    tri.positions[1] = texelFetch(tri_tex, ivec2(1, i), 0);
+    tri.positions[2] = texelFetch(tri_tex, ivec2(2, i), 0);
+    tri.normal = texelFetch(tri_tex, ivec2(3, i), 0);
+    tri.color = texelFetch(tri_tex, ivec2(4, i), 0);
+    tri.emission = texelFetch(tri_tex, ivec2(5, i), 0);
+
+    vec4 params = texelFetch(tri_tex, ivec2(6, i), 0);
+    tri.reflectivity = params.x;
+    tri.transparency = params.y;
+    tri.ior = params.z;
+    return tri;
+}
 
 out vec4 fragColor;
 
@@ -106,12 +120,7 @@ bool ray_triangle_intersection(out float out_t, vec3 origin, vec3 direction, tri
 // \param origin The position at which the ray starts (o)
 // \param direction The direction vector of the ray (d)
 // \return true if there is an intersection, false otherwise
-bool ray_mesh_intersection(
-    out float out_t,
-    out int out_index,
-    vec3 origin,
-    vec3 direction
-) {
+bool ray_mesh_intersection(out float out_t, out int out_index, vec3 origin, vec3 direction) {
     // find the nearest intersection across all triangles
     out_t = 1.0e38;
 
@@ -122,7 +131,7 @@ bool ray_mesh_intersection(
         float temp = 0.0;
 
         // check for intersection with each triangle, return the closest one
-        if (ray_triangle_intersection(temp, origin, direction, tris[i])) {
+        if (ray_triangle_intersection(temp, origin, direction, get_triangle(i))) {
             if (temp < out_t) {
                 out_t = temp;
                 hit_index = i;
@@ -152,9 +161,7 @@ bool isInShadow(
     for (int i = 0; i < tri_count; i++) {
         float t;
 
-        if (ray_triangle_intersection(
-            t, origin, direction, tris[i]
-        )) {
+        if (ray_triangle_intersection(t, origin, direction, get_triangle(i))) {
             if (t < max_distance - 1e-4) {
                 return true;
             }
@@ -206,7 +213,7 @@ vec3 traceRay(vec3 ray_origin, vec3 ray_direction) {
             break;
         } 
 
-        triangle_t tri = tris[tri_index];
+        triangle_t tri = get_triangle(tri_index);
 
         vec3 hit_point = ray_origin + t * ray_direction;
         vec3 normal = normalize(tri.normal.xyz);

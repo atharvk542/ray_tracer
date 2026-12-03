@@ -14,7 +14,6 @@ if USE_SERIAL:
     ser = serial.Serial('/dev/cu.usbmodem1101', 115200, timeout=0.1)
 
 SCENE_FILENAME = "box1.glb"
-UBO_BINDING = 3
 LIGHT_MAX = 10
 BOX_CENTER = np.array([0.278, 0.2, 0.2744], dtype=np.float32) # TODO calculate from scene file
 
@@ -97,7 +96,7 @@ def create_triangle_texture(scene, ctx, triangle_count):
         gpu_data[i, 6, 1] = tri.get("transparency", 0.0)
         gpu_data[i, 6, 2] = tri.get("ior", 1.0)
         
-    tex = ctx.texture((7, n), 4, gpu_data.tobytes(), dtype="f4")
+    tex = ctx.texture((7, triangle_count), 4, gpu_data.tobytes(), dtype="f4")
     return tex
 
 def group_lights(scene):
@@ -178,7 +177,7 @@ def load_scene(filename, ctx):
     program["light_emissions"].write(light_emissions.tobytes())
 
     # create triangle texture
-    tri_tex = create_triangle_texture(scene, ctx)
+    tri_tex = create_triangle_texture(scene, ctx, len(scene))
     tri_tex.use(location=0)
     program["tri_tex"].value = 0
     program["tri_count"].value = len(scene)
@@ -203,7 +202,7 @@ def load_scene(filename, ctx):
         [(vbo, "2f", "in_vert")]
     )
 
-    return program, vao, vbo, triangle_ubo
+    return program, vao, vbo, tri_tex
 
 # handle input if IMU not connected, can use keyboard to move camera around
 def move_camera(pos, dt):
@@ -249,7 +248,7 @@ if __name__ == '__main__':
 
 
     # load scene
-    program, vao, vbo, triangle_ubo = load_scene(SCENE_FILENAME, ctx)
+    program, vao, vbo, tri_tex = load_scene(SCENE_FILENAME, ctx)
 
     fb_width, fb_height = window.fbo.size
 
@@ -272,7 +271,6 @@ if __name__ == '__main__':
     camera_direction = np.array([0.0, -1.0, 0.0], dtype=np.float32)
     program['camera_position'].value = tuple(camera_position)
     program['camera_direction'].value = tuple(camera_direction)
-    program['tri_count'].value = 30
 
     last_time = time.perf_counter()
     try:
@@ -307,6 +305,6 @@ if __name__ == '__main__':
         if USE_SERIAL:
             ser.close()
         window.close()
-        triangle_ubo.release()
+        tri_tex.release()
         vao.release()
         vbo.release()
