@@ -13,12 +13,14 @@ USE_SERIAL = False
 if USE_SERIAL:
     ser = serial.Serial('/dev/cu.usbmodem1101', 115200, timeout=0.1)
 
-SCENE_FILENAME = "box1.glb"
+SCENE_FILENAME = "scenes/box1v3.glb"
 LIGHT_MAX = 10
-BOX_CENTER = np.array([0.278, 0.2, 0.2744], dtype=np.float32) # TODO calculate from scene file
+# BOX_CENTER = np.array([0.278, 0.2, 0.2744], dtype=np.float32) # TODO calculate from scene file
+BOX_CENTER = np.array([2, 2, 4], dtype=np.float32) # TODO calculate from scene file
 
 pressed_keys = set()
 
+# read serial input data idk
 def read_data():
     line = ser.readline().decode('UTF-8', errors='ignore').strip()
 
@@ -36,7 +38,7 @@ def read_data():
         return None
 
 def get_camera_direction(yaw, pitch, roll):
-    # do some math to take the yaw, pitch, roll and compute the camera position on a sphere of given radius
+    # do some math to take the yaw, pitch, roll and return camera direction vector
     yaw = np.radians(yaw)
     pitch = np.radians(pitch)
 
@@ -46,35 +48,55 @@ def get_camera_direction(yaw, pitch, roll):
 
     return np.array([x, y, z], dtype=np.float32)
 
-def load_mesh(filename, color=(0.8, 0.8, 0.8)):
-
-    # load as scene
-    loaded_scene = trimesh.load(
+def load_mesh(filename):
+    scene = trimesh.load_scene(
         filename,
-        force="scene"
+        process=False,
+        merge_primitives=True
     )
 
-    # combine all objects into one mesh
-    mesh = loaded_scene.to_geometry()
-
     triangles = []
+    graph = scene.graph.transforms
 
-    for i, face in enumerate(mesh.faces):
-        positions = mesh.vertices[face]
-        normal = mesh.face_normals[i]
+    rotation = trimesh.transformations.rotation_matrix(
+        np.pi / 2, [1, 0, 0]
+    )
 
-        triangles.append({
-            "positions": positions.tolist(),
-            "normal": normal.tolist(),
-            "color": color,
-            "emission": (0.0, 0.0, 0.0),
-            "reflectivity": 0.0,
-            "transparency": 0.0,
-            "ior": 1.0
-        })
+    for node in scene.graph.nodes_geometry:
+        transform, name = scene.graph[node]
 
-    # print("Triangles created:", len(triangles))
+        mesh = scene.geometry[name].copy()
+        mesh.apply_transform(transform)
 
+        # Rotate BEFORE extracting triangles
+        mesh.apply_transform(rotation)
+
+        parent = graph.parents[node]
+        props = graph.edge_data[(parent, node)].get("metadata", {})
+
+        mat = mesh.visual.material
+        color = mat.main_color[:3] / 255.0
+
+        emission = mat.emissiveFactor
+
+        if emission is None:
+            emission = np.zeros(3)
+
+        emission = emission * props.get("emission_strength", 1.0)
+
+        for i, face in enumerate(mesh.faces):
+            triangles.append({
+                "positions": mesh.vertices[face],
+                "normal": mesh.face_normals[i],
+                "color": color,
+                "emission": emission,
+                "reflectivity": props.get("reflectivity", 0.0),
+                "transparency": props.get("transparency", 0.0),
+                "ior": props.get("ior", 1.5),
+                "light_id": node
+            })
+
+    print("Total triangles:", len(triangles))
     return triangles
 
 def create_triangle_texture(scene, ctx, triangle_count):
@@ -153,8 +175,8 @@ def load_scene(filename, ctx):
 
     # load blender file with trimesh
     # temporarily, load hardcoded scene from temporary_scene.py
-    # scene = load_mesh(filename)
-    scene = load_temp_scene()
+    scene = load_mesh(filename)
+    # scene = load_temp_scene()
 
     # program 
     program = ctx.program(
@@ -183,15 +205,7 @@ def load_scene(filename, ctx):
     program["tri_count"].value = len(scene)
 
     # draw fullscreen quad for vertex shader
-    quad_vertices = np.array([
-        -1.0, -1.0,
-         1.0, -1.0,
-        -1.0,  1.0,
-
-        -1.0,  1.0,
-         1.0, -1.0,
-         1.0,  1.0,
-    ], dtype="f4")
+    quad_vertices = np.array([-1.0, -1.0, 1.0, -1.0, -1.0,  1.0, -1.0,  1.0, 1.0, -1.0, 1.0,  1.0,], dtype="f4")
 
     # upload vertex quad
     vbo = ctx.buffer(quad_vertices.tobytes())
@@ -254,11 +268,7 @@ if __name__ == '__main__':
 
     ctx.viewport = (0, 0, fb_width, fb_height)
 
-    program["iResolution"].value = (
-                float(fb_width),
-                float(fb_height),
-                1.0
-    )
+    program["iResolution"].value = (float(fb_width), float(fb_height), 1.0)
 
     ctx.disable(moderngl.DEPTH_TEST)
 
@@ -268,7 +278,7 @@ if __name__ == '__main__':
 
     # initialize camera state
     camera_position = BOX_CENTER
-    camera_direction = np.array([0.0, -1.0, 0.0], dtype=np.float32)
+    camera_direction = np.array([1.0, 0.0, 0.0], dtype=np.float32)    
     program['camera_position'].value = tuple(camera_position)
     program['camera_direction'].value = tuple(camera_direction)
 
@@ -299,6 +309,8 @@ if __name__ == '__main__':
             program['camera_direction'].value = tuple(camera_direction)
 
             vao.render(mode=moderngl.TRIANGLES)
+
+            print("Camera position:", camera_position, "direction:", camera_direction)
 
             window.swap_buffers()
     except KeyboardInterrupt:

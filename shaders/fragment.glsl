@@ -162,7 +162,7 @@ bool isInShadow(
         float t;
 
         if (ray_triangle_intersection(t, origin, direction, get_triangle(i))) {
-            if (t < max_distance - 1e-4) {
+            if (t < max_distance - 1e-4 && length(get_triangle(i).emission.xyz) <= 0.0) {
                 return true;
             }
         }
