@@ -2,43 +2,54 @@ import serial
 import moderngl
 import time
 import trimesh
+import threading
+import queue
 import moderngl_window as glw
 import numpy as np
 from scenes.temporary_scene import load_temp_scene
 from pynput import keyboard
 from pathlib import Path
 
-USE_SERIAL = False
+USE_SERIAL = True
 
 if USE_SERIAL:
-    ser = serial.Serial('/dev/cu.usbmodem1101', 115200, timeout=0.1)
+    ser = serial.Serial('/dev/cu.usbmodem1101', 115200, timeout=0)
 
-SCENE_FILENAME = "scenes/box1v3.glb"
+SCENE_FILENAME = "scenes/box2.glb"
 LIGHT_MAX = 10
 # BOX_CENTER = np.array([0.278, 0.2, 0.2744], dtype=np.float32) # TODO calculate from scene file
-BOX_CENTER = np.array([2, 2, 4], dtype=np.float32) # TODO calculate from scene file
+BOX_CENTER = np.array([-11.5, 0, 4], dtype=np.float32) # TODO calculate from scene file
 
 pressed_keys = set()
 
-# read serial input data idk
-def read_data():
-    line = ser.readline().decode('UTF-8', errors='ignore').strip()
+imu_data = None
 
-    if not line:
-        return None
+imu_queue = queue.Queue()
+stop_event = threading.Event()
 
-    try:
-        yaw = float(line.split('y')[1].split('p')[0])
-        pitch = float(line.split('p')[1].split('r')[0])
-        roll = float(line.split('r')[1])
+# read serial input data, do it with a separate thread
+def read_data(queue):
+    while not stop_event.is_set():
+        try:
+            line = ser.readline().decode('UTF-8', errors='ignore').strip()
+            if line:
+                yaw = float(line.split('y')[1].split('p')[0])
+                pitch = float(line.split('p')[1].split('r')[0])
+                roll = float(line.split('r')[1])
 
-        return [yaw, pitch, roll]
+                imu_data = (yaw, pitch, roll)
+                queue.put(imu_data)
+        except (ValueError, IndexError) as e:
+            continue # ignore bad lines at startup
+        except serial.SerialException as e:
+            print(f"Serial error: {e}")
+            break
 
-    except (ValueError, IndexError):
-        return None
 
 def get_camera_direction(yaw, pitch, roll):
     # do some math to take the yaw, pitch, roll and return camera direction vector
+    # TODO make this face in a fed in initial camera_direction 
+
     yaw = np.radians(yaw)
     pitch = np.radians(pitch)
 
@@ -46,31 +57,26 @@ def get_camera_direction(yaw, pitch, roll):
     y = -np.cos(yaw) * np.cos(pitch)
     z = np.sin(pitch)
 
-    return np.array([x, y, z], dtype=np.float32)
+    return np.array([x, y, z], dtype=np.float32) 
 
 def load_mesh(filename):
-    scene = trimesh.load_scene(
-        filename,
-        process=False,
-        merge_primitives=True
-    )
+    scene = trimesh.load_scene(filename, process=False, merge_primitives=True) # TODO find exactly what this does
 
     triangles = []
     graph = scene.graph.transforms
 
-    rotation = trimesh.transformations.rotation_matrix(
-        np.pi / 2, [1, 0, 0]
-    )
+    rotation = trimesh.transformations.rotation_matrix(np.pi / 2, [1, 0, 0])
 
     for node in scene.graph.nodes_geometry:
         transform, name = scene.graph[node]
 
         mesh = scene.geometry[name].copy()
-        mesh.apply_transform(transform)
+        mesh.apply_transform(transform) # TODO figure out what this does
 
-        # Rotate BEFORE extracting triangles
+        # rotate by 90 degrees around x axis
         mesh.apply_transform(rotation)
 
+        # TODO still figure out what this does
         parent = graph.parents[node]
         props = graph.edge_data[(parent, node)].get("metadata", {})
 
@@ -96,11 +102,10 @@ def load_mesh(filename):
                 "light_id": node
             })
 
-    print("Total triangles:", len(triangles))
     return triangles
 
 def create_triangle_texture(scene, ctx, triangle_count):
-    # 7 vec4 slots per triangle:
+    # 7 vec4 slots per triangle, but they only use first 3 components of each vec4:
     # 0-2: positions
     # 3: normal
     # 4: color
@@ -124,11 +129,8 @@ def create_triangle_texture(scene, ctx, triangle_count):
 def group_lights(scene):
     groups = {}
 
-    # aggregate triangles by light_id into groups
+    # aggregate triangles by light_id into groups so we can find centroid of each group
     for i, tri in enumerate(scene):
-        if np.linalg.norm(tri["emission"]) <= 0:
-            continue
-
         light_id = tri.get("light_id", ("triangle", i))
 
         if light_id not in groups:
@@ -161,12 +163,8 @@ def group_lights(scene):
             continue 
 
         lights.append({
-            "position": np.average(
-                centers, weights=areas, axis=0
-            ),
-            "emission": np.average(
-                emissions, weights=areas, axis=0
-            )
+            "position": np.average(centers, weights=areas, axis=0),
+            "emission": np.average(emissions, weights=areas, axis=0)
         })
 
     return lights
@@ -174,8 +172,9 @@ def group_lights(scene):
 def load_scene(filename, ctx):
 
     # load blender file with trimesh
-    # temporarily, load hardcoded scene from temporary_scene.py
     scene = load_mesh(filename)
+    
+    # temporarily, load hardcoded scene from temporary_scene.py
     # scene = load_temp_scene()
 
     # program 
@@ -205,21 +204,19 @@ def load_scene(filename, ctx):
     program["tri_count"].value = len(scene)
 
     # draw fullscreen quad for vertex shader
-    quad_vertices = np.array([-1.0, -1.0, 1.0, -1.0, -1.0,  1.0, -1.0,  1.0, 1.0, -1.0, 1.0,  1.0,], dtype="f4")
+    quad_vertices = np.array([-1.0, -1.0, 1.0, -1.0, -1.0,  1.0, -1.0, 1.0, 1.0, -1.0, 1.0,  1.0,], dtype="f4")
 
     # upload vertex quad
     vbo = ctx.buffer(quad_vertices.tobytes())
 
     # attach to vertex array 
-    vao = ctx.vertex_array(
-        program,
-        [(vbo, "2f", "in_vert")]
-    )
+    vao = ctx.vertex_array(program, [(vbo, "2f", "in_vert")])
 
     return program, vao, vbo, tri_tex
 
 # handle input if IMU not connected, can use keyboard to move camera around
 def move_camera(pos, dt):
+    # TODO make this work with camera direction vector but i dont feel like it
     speed = 1.5
     movement = speed * dt
 
@@ -260,7 +257,6 @@ if __name__ == '__main__':
     ctx = window.ctx
     glw.activate_context(window, ctx=ctx)
 
-
     # load scene
     program, vao, vbo, tri_tex = load_scene(SCENE_FILENAME, ctx)
 
@@ -282,14 +278,20 @@ if __name__ == '__main__':
     program['camera_position'].value = tuple(camera_position)
     program['camera_direction'].value = tuple(camera_direction)
 
+    # start serial reading thread if IMU is connected
+    if USE_SERIAL:
+        serial_thread = threading.Thread(target=read_data, args=(imu_queue,), daemon=True)
+        serial_thread.start()
+
     last_time = time.perf_counter()
     try:
         while not window.is_closing: 
             if USE_SERIAL:
-                imu_data = read_data()
-                if imu_data is not None:
-                    yaw, pitch, roll = imu_data
+                try:
+                    yaw, pitch, roll = imu_queue.get_nowait()
                     camera_direction = get_camera_direction(yaw, pitch, roll)
+                except queue.Empty:
+                    continue
                     
             # calculate delta time for camera movement
             current_time = time.perf_counter()
