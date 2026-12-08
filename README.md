@@ -1,7 +1,5 @@
 # Ray-tracer from scratch
 
-its a ray tracer from scratch
+ModernGL and GLSL based ray-tracer. 
 
-
-controls: 
-WASD, RF to move aorund int eh 
+Controls: WASD for upwards, downwards, left, and right movement, RF for y-direction forwards and backwards movement. 

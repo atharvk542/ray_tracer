@@ -3,7 +3,6 @@ import moderngl
 import time
 import trimesh
 import threading
-import queue
 import moderngl_window as glw
 import numpy as np
 from scenes.temporary_scene import load_temp_scene
@@ -13,9 +12,9 @@ from pathlib import Path
 USE_SERIAL = True
 
 if USE_SERIAL:
-    ser = serial.Serial('/dev/cu.usbmodem1101', 115200, timeout=0)
+    ser = serial.Serial('/dev/cu.usbmodem1101', 115200, timeout=0.05)
 
-SCENE_FILENAME = "scenes/box2.glb"
+SCENE_FILENAME = "scenes/suzanne.glb"
 LIGHT_MAX = 10
 # BOX_CENTER = np.array([0.278, 0.2, 0.2744], dtype=np.float32) # TODO calculate from scene file
 BOX_CENTER = np.array([-11.5, 0, 4], dtype=np.float32) # TODO calculate from scene file
@@ -23,12 +22,13 @@ BOX_CENTER = np.array([-11.5, 0, 4], dtype=np.float32) # TODO calculate from sce
 pressed_keys = set()
 
 imu_data = None
-
-imu_queue = queue.Queue()
+imu_lock = threading.Lock()
 stop_event = threading.Event()
 
 # read serial input data, do it with a separate thread
-def read_data(queue):
+def read_data():
+    global imu_data
+
     while not stop_event.is_set():
         try:
             line = ser.readline().decode('UTF-8', errors='ignore').strip()
@@ -37,8 +37,8 @@ def read_data(queue):
                 pitch = float(line.split('p')[1].split('r')[0])
                 roll = float(line.split('r')[1])
 
-                imu_data = (yaw, pitch, roll)
-                queue.put(imu_data)
+                with imu_lock:
+                    imu_data = (yaw, pitch, roll)
         except (ValueError, IndexError) as e:
             continue # ignore bad lines at startup
         except serial.SerialException as e:
@@ -98,9 +98,12 @@ def load_mesh(filename):
                 "emission": emission,
                 "reflectivity": props.get("reflectivity", 0.0),
                 "transparency": props.get("transparency", 0.0),
-                "ior": props.get("ior", 1.5),
+                "ior": props.get("ior", 1.0),
                 "light_id": node
             })
+
+        print(node, dict(props))
+        print("transparency:", props.get("transparency"), "reflectivity:", props.get("reflectivity"), "ior:", props.get("ior"))
 
     return triangles
 
@@ -131,6 +134,8 @@ def group_lights(scene):
 
     # aggregate triangles by light_id into groups so we can find centroid of each group
     for i, tri in enumerate(scene):
+        if not np.any(tri["emission"] > 0.0):
+            continue
         light_id = tri.get("light_id", ("triangle", i))
 
         if light_id not in groups:
@@ -280,7 +285,7 @@ if __name__ == '__main__':
 
     # start serial reading thread if IMU is connected
     if USE_SERIAL:
-        serial_thread = threading.Thread(target=read_data, args=(imu_queue,), daemon=True)
+        serial_thread = threading.Thread(target=read_data, daemon=True)
         serial_thread.start()
 
     last_time = time.perf_counter()
@@ -288,9 +293,13 @@ if __name__ == '__main__':
         while not window.is_closing: 
             if USE_SERIAL:
                 try:
-                    yaw, pitch, roll = imu_queue.get_nowait()
-                    camera_direction = get_camera_direction(yaw, pitch, roll)
-                except queue.Empty:
+                    with imu_lock:
+                        latest_data = imu_data
+                    
+                    if latest_data is not None:
+                        yaw, pitch, roll = latest_data
+                        camera_direction = get_camera_direction(yaw, pitch, roll)
+                except (ValueError, IndexError) as e:
                     continue
                     
             # calculate delta time for camera movement
